@@ -1,7 +1,8 @@
-# claude-quota — a Claude Code plugin marketplace
+# claude-sg-toolbox — a Claude Code plugin marketplace
 
-A tiny [Claude Code](https://claude.com/claude-code) **plugin marketplace**. Right now it
-ships one plugin, **`quota`**, which tells you how much Claude usage you have left
+Stefan's personal [Claude Code](https://claude.com/claude-code) **plugin marketplace** — a
+toolbox of handy utility plugins. Right now it ships one plugin, **`quota`**, which tells
+you how much Claude usage you have left
 (5-hour, 7-day, and per-model weekly windows) — straight from your terminal, for free.
 
 ## Install (for friends — two commands)
@@ -9,14 +10,14 @@ ships one plugin, **`quota`**, which tells you how much Claude usage you have le
 In any Claude Code session:
 
 ```text
-/plugin marketplace add anion0278/claude-quota
-/plugin install quota@claude-quota
+/plugin marketplace add anion0278/claude-sg-toolbox
+/plugin install quota@claude-sg-toolbox
 ```
 
 That's it. Now just ask Claude things like **"how much quota do I have left?"** or
 **"am I close to the 5h limit?"** and the `quota` skill runs automatically.
 
-> To remove it later: `/plugin uninstall quota@claude-quota`.
+> To remove it later: `/plugin uninstall quota@claude-sg-toolbox`.
 
 ## What the `quota` plugin does
 

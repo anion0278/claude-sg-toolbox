@@ -1,7 +1,7 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
-  "name": "claude-quota",
-  "description": "Stefan's Claude Code marketplace — handy personal plugins. Currently ships the quota plugin.",
+  "name": "claude-sg-toolbox",
+  "description": "Stefan's personal Claude Code toolbox — a marketplace of handy utility plugins. Currently ships the quota plugin.",
   "owner": {
     "name": "anion0278",
     "email": "anion0278@gmail.com"
@@ -15,7 +15,7 @@
       },
       "category": "productivity",
       "source": "./plugins/quota",
-      "homepage": "https://github.com/anion0278/claude-quota"
+      "homepage": "https://github.com/anion0278/claude-sg-toolbox"
     }
   ]
 }
