@@ -1,0 +1,19 @@
+{
+  "name": "quota",
+  "description": "Read remaining Claude usage quota (5h / 7d / per-model weekly) from the free account-metadata endpoint, with a clearly-announced billed fallback.",
+  "version": "1.0.0",
+  "author": {
+    "name": "anion0278",
+    "email": "anion0278@gmail.com"
+  },
+  "homepage": "https://github.com/anion0278/claude-quota",
+  "repository": "https://github.com/anion0278/claude-quota",
+  "license": "MIT",
+  "keywords": [
+    "quota",
+    "usage",
+    "rate-limit",
+    "claude",
+    "productivity"
+  ]
+}

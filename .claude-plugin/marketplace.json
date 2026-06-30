@@ -1,0 +1,21 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "claude-quota",
+  "description": "Stefan's Claude Code marketplace — handy personal plugins. Currently ships the quota plugin.",
+  "owner": {
+    "name": "anion0278",
+    "email": "anion0278@gmail.com"
+  },
+  "plugins": [
+    {
+      "name": "quota",
+      "description": "Read how much Claude usage quota is left — 5-hour, 7-day, and per-model weekly windows — for a Claude.ai (Max/Pro) session. Primary path is FREE (a metadata GET, zero tokens); falls back to a tiny billed request only if that fails.",
+      "author": {
+        "name": "anion0278"
+      },
+      "category": "productivity",
+      "source": "./plugins/quota",
+      "homepage": "https://github.com/anion0278/claude-quota"
+    }
+  ]
+}
