@@ -7,3 +7,8 @@ __pycache__/
 Thumbs.db
 .idea/
 .vscode/
+
+# Local state of the desktop widget — never publish these
+widget_pos.json
+*.bak
+*.log

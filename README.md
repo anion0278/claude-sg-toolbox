@@ -43,6 +43,15 @@ Claude usage quota  (source: free /api/oauth/usage)
 - `bash`, `curl`, and `python` available on `PATH` (standard on macOS/Linux; on Windows
   the Git Bash that ships with Git works).
 
+## Also here: a desktop widget
+
+[`quota-widget/`](quota-widget/) is a standalone Windows desktop panel showing the same
+numbers — always on top, draggable, tray icon, live countdowns to each reset. It is not
+a Claude Code plugin (nothing to `/plugin install`); just run
+`Start Quota Widget.vbs`. Unlike the shell script, it **renews the OAuth token by
+itself** when it expires, so it keeps working without opening Claude Code. See
+[quota-widget/README.md](quota-widget/README.md).
+
 ## Repo layout
 
 ```text
@@ -51,6 +60,10 @@ plugins/quota/
   .claude-plugin/plugin.json        # plugin manifest
   skills/quota/SKILL.md             # when to trigger + how to run
   skills/quota/check_quota.sh       # the actual quota reader
+quota-widget/                       # standalone Windows desktop widget (not a plugin)
+  quota_widget.pyw                  # the widget itself (stdlib only)
+  Start Quota Widget.vbs            # console-less launcher
+  sync-from-install.ps1             # copies the widget here from its install folder
 ```
 
 ## License
