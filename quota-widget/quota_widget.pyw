@@ -27,6 +27,7 @@ import shutil
 import socket
 import threading
 import datetime
+import traceback
 import urllib.request
 import urllib.error
 import ctypes
@@ -83,10 +84,19 @@ LOCK_STALE   = 60                     # a lock file older than this is abandoned
 REFRESH_SEC = 600                     # base re-fetch interval — 10 min (gentle)
 JITTER_SEC  = 90                      # random spread so refreshes don't align
 MAX_BACKOFF = 1800                    # cap for backoff after 429 / errors — 30 min
+NET_BACKOFF = 30                      # first retry after a connectivity failure:
+                                      # nobody is being nagged, we never reached
+                                      # the server, and the outage is often over
+                                      # seconds later (resume from sleep)
+WAKE_GAP    = 30                      # wall clock jumping this far ahead between
+                                      # 1s ticks means we were suspended
+WAKE_DELAY  = 5                       # ...then wait this long for the NIC/DNS
 LOCK_PORT   = 50573                   # single-instance guard (loopback bind)
 _HERE       = os.path.dirname(os.path.abspath(__file__))
 POS_FILE    = os.path.join(_HERE, "widget_pos.json")
 ICON_FILE   = os.path.join(_HERE, "claude_quota.ico")
+ERR_LOG     = os.path.join(_HERE, "fetch_errors.log")
+ERR_LOG_MAX = 64 * 1024               # keep the tail, never grow without bound
 
 DEFAULT_ALPHA = 0.85                  # configured (mouse-away) opacity
 
@@ -130,9 +140,10 @@ class TransientError(RuntimeError):
     """Refresh didn't happen for a reason that may well pass by itself
     (offline, rate-limited, server error). The stored credentials are intact."""
 
-    def __init__(self, msg, retry_after=0):
+    def __init__(self, msg, retry_after=0, net=False):
         super().__init__(msg)
         self.retry_after = retry_after
+        self.net = net                    # never reached the server (offline/DNS/TLS)
 
 
 def _open(req, timeout=15):
@@ -221,6 +232,7 @@ def _post_refresh(refresh_token):
     last = "unknown error"
     retry_after = 0
     transient = True                      # nothing has told us the creds are bad yet
+    net = False                           # last failure was "never reached the server"
     for url in TOKEN_URLS:
         req = urllib.request.Request(url, data=body, method="POST", headers={
             "content-type": "application/json",
@@ -231,7 +243,7 @@ def _post_refresh(refresh_token):
             out = _open(req, timeout=20)
             if out.get("access_token"):
                 return out
-            last, transient = "no access_token in response", False
+            last, transient, net = "no access_token in response", False, False
         except urllib.error.HTTPError as ex:
             if ex.code in (400, 401):     # refresh token itself is dead
                 raise AuthError("login expired — run `claude` to sign in again")
@@ -240,12 +252,13 @@ def _post_refresh(refresh_token):
                 # 429 — passes on its own, so never nag the user about it
                 last = "refresh rate-limited" if ex.code == 429 else f"server {ex.code}"
                 retry_after = max(retry_after, retry_after_secs(ex))
+                net = False               # the server answered, so we are online
             else:
-                last, transient = f"HTTP {ex.code}", False
+                last, transient, net = f"HTTP {ex.code}", False, False
         except Exception as ex:
-            last = type(ex).__name__      # offline / DNS / TLS
+            last, net = type(ex).__name__, True   # offline / DNS / TLS
     if transient:
-        raise TransientError(f"token refresh: {last}", retry_after)
+        raise TransientError(f"token refresh: {last}", retry_after, net=net)
     raise AuthError(f"token refresh failed ({last})")
 
 
@@ -331,6 +344,28 @@ def retry_after_secs(http_error):
         return max(0, int(v)) if v and v.isdigit() else 0
     except Exception:
         return 0
+
+
+def log_fetch_error(note, detail=None):
+    """Append one line per failed fetch (plus a traceback for unexpected ones).
+
+    The widget has no console: a .pyw has nowhere to print, so without this file
+    a stuck widget can only be diagnosed by re-running the code by hand. Failures
+    are rare and the file is trimmed, so this stays tiny."""
+    try:
+        stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with open(ERR_LOG, "a", encoding="utf-8") as f:
+            f.write(f"{stamp}  {note}\n")
+            if detail:
+                f.write("".join(f"    {l}\n" for l in
+                                str(detail).rstrip().splitlines()))
+        if os.path.getsize(ERR_LOG) > ERR_LOG_MAX:
+            with open(ERR_LOG, "r", encoding="utf-8", errors="replace") as f:
+                tail = f.read()[-ERR_LOG_MAX // 2:]
+            with open(ERR_LOG, "w", encoding="utf-8") as f:
+                f.write(tail)
+    except OSError:
+        pass                              # logging must never break the widget
 
 
 def single_instance_lock():
@@ -758,6 +793,7 @@ class QuotaWidget:
         self.transient = None
         self.backoff = 0
         self._timer_id = None
+        self._last_tick = time.time()     # wake-from-suspend detector, see _tick
         self.last_update = None
 
         self.cfg_alpha = DEFAULT_ALPHA       # mouse-away opacity (from settings)
@@ -1089,12 +1125,14 @@ class QuotaWidget:
         threading.Thread(target=self._do_fetch, daemon=True).start()
 
     def _do_fetch(self):
+        detail = None                     # traceback, for the unexplained kind only
         try:
             result = {"data": fetch_usage()}
         except AuthError as ex:
             result = {"auth": str(ex)}
         except TransientError as ex:
-            result = {"transient": str(ex), "retry_after": ex.retry_after}
+            result = {"transient": str(ex), "retry_after": ex.retry_after,
+                      "net": ex.net}
         except urllib.error.HTTPError as ex:
             if ex.code in (401, 403):
                 # already retried with a freshly refreshed token — so this is real
@@ -1104,8 +1142,17 @@ class QuotaWidget:
                 result = {"transient": note, "retry_after": retry_after_secs(ex)}
             else:
                 result = {"transient": f"HTTP {ex.code}", "retry_after": 0}
-        except Exception:
-            result = {"transient": "no connection", "retry_after": 0}
+        except Exception as ex:
+            # Naming the exception matters: "no connection" reads like the Wi-Fi
+            # is down, but the very same catch-all fires when the socket is
+            # blocked by something local (AV, a sandboxed parent process) or when
+            # the response doesn't parse — and those need a different fix.
+            detail = traceback.format_exc()
+            result = {"transient": f"no connection ({type(ex).__name__})",
+                      "retry_after": 0, "net": True}
+        note = result.get("auth") or result.get("transient")
+        if note:
+            log_fetch_error(note, detail)
         self.root.after(0, lambda: self._apply_fetch(result))
 
     def _apply_fetch(self, result):
@@ -1122,7 +1169,10 @@ class QuotaWidget:
             delay = REFRESH_SEC
         else:
             self.transient = result["transient"]
-            self.backoff = min(MAX_BACKOFF, max(self.backoff * 2, REFRESH_SEC))
+            # a connectivity failure never touched the server, so retrying soon
+            # is polite — and the outage is often already over (resume from sleep)
+            base = NET_BACKOFF if result.get("net") else REFRESH_SEC
+            self.backoff = min(MAX_BACKOFF, max(self.backoff * 2, base))
             delay = max(result.get("retry_after", 0), self.backoff)
         self._render()
         self._arm_next(delay)
@@ -1220,6 +1270,16 @@ class QuotaWidget:
             r["val"].config(text=f"{float(pct):.0f}%  ·  in {eta}")
 
     def _tick(self):
+        # Tk timers don't run while the machine is suspended, so a wall clock
+        # that jumped far ahead between two 1s ticks means we just woke up. The
+        # access token is likely expired AND the NIC/DNS aren't up yet, which is
+        # exactly how the widget used to get stuck on "token refresh: URLError"
+        # for a whole backoff period. Start over instead: clean slate, short wait.
+        now = time.time()
+        if now - self._last_tick > WAKE_GAP:
+            self.backoff = 0
+            self._arm_next(WAKE_DELAY)
+        self._last_tick = now
         if self.data:
             self._update_countdowns()
         self.root.after(1000, self._tick)

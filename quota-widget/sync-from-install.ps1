@@ -5,8 +5,8 @@
 # never moved. This repo holds a published copy for history/distribution.
 #
 # Only the files below are copied. Everything else in the install folder is local
-# state (saved position and opacity, __pycache__, tray_error.log, .bak) and must
-# NOT land in a public repo.
+# state (saved position and opacity, __pycache__, tray_error.log, fetch_errors.log,
+# .bak) and must NOT land in a public repo.
 
 $ErrorActionPreference = 'Stop'
 
