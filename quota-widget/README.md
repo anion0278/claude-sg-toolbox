@@ -29,7 +29,10 @@ values stay on screen and it keeps retrying with backoff.
 - **Refresh now:** click `⟳`.
 - **Close:** click `✕` (it remembers its position in `widget_pos.json`).
 
-By default it shows **5h** and **7d all**. The **7d Opus** row is hidden (usually `n/a`
+By default it shows **5h** and **7d all**, plus **7d Fable**: Fable has its own weekly
+quota, separate from `7d all`. The API gives it only as a `limits[]` entry
+(`kind=weekly_scoped`, model `Fable`), the widget picks it from there; the row is hidden
+if the account has no such entry. The **7d Opus** row is hidden (usually `n/a`
 on Max plans — no separate Opus weekly bucket). To show it:
 
 ```
@@ -39,6 +42,52 @@ pythonw quota_widget.pyw --opus
 (Edit the shortcut / `Start Quota Widget.vbs` to add `--opus` if you want it always on.)
 
 Bar colors: green < 70 %, orange 70–90 % or `warning` severity, red ≥ 90 %.
+
+## esoul row
+
+If the ExternalSoul **My Computer** agent is installed (`~/.esoul-computer`), an
+extra `esoul` row shows whether esoul is using this machine right now:
+
+| Dot | Text | Meaning |
+|---|---|---|
+| blue, blinking | `in use · terminal, command, Claude working` | a browser terminal is open, a command or file operation is running, or a Claude started from esoul is working |
+| blue, steady | `idle · Claude open` | a Claude started from esoul exists but sits at its prompt |
+| green | `ready` | the agent runs, nothing is happening |
+| orange | `agent not running` | no heartbeat for 2.5 minutes |
+
+The row is hidden on machines without the agent. Everything is read locally every
+3 s (the agent's heartbeat file and `running/` markers, the terminal host's TCP
+connections, the process tree); nothing goes over the network. A connection counts
+as a terminal only after it has lasted 10 s, because tunnel health checks also open
+short ones. A Claude counts as working above 8 % of one CPU core.
+
+Each period of use goes to `esoul_usage.log` next to the widget:
+
+```
+2026-10-10 14:02:11  in use: terminal
+2026-10-10 14:02:40    + Claude working
+2026-10-10 14:19:05  idle again after 16m 54s
+```
+
+## Dock fix button
+
+Only where the `fix-dock` skill is installed (`~/.claude/skills/fix-dock` and
+`~/.claude/helpers/run-elevated.ps1`); hidden everywhere else. `⚓` in the title bar
+(or **Fix dock** in the tray menu) first checks, without admin, whether the Lenovo
+TB4 dock's USB4 router is attached. If it is, it just says `tunnel up, nothing to
+fix`. If the laptop does not see the dock at all, not even on USB 2.0, the script
+cannot help: it skips UAC and asks you to replug the dock, power it off for 30 s and
+press `⚓` again. Otherwise it runs `fix-ghost-routers.ps1` elevated (one UAC prompt).
+The same replug request appears if the tunnel is still down afterwards. The result
+stays in a `dock` row for 90 s; click the row to dismiss it.
+
+Whatever the dock result was, the button then also resets the laptop's own screen
+(`kick-internal-display.ps1` from the same skill: refresh rate to the other value and
+back, about 6 s of blinking, no admin). Windows can report that panel as active while it
+shows nothing, and it cannot be detected from code, so the reset is unconditional. The
+row gets ` · laptop screen reset` appended; if there is no internal panel on the desktop
+(lid closed) nothing is added, and a failed reset turns the dot orange.
+Tests: `python -m unittest test_dock_button`.
 
 ## Auto-start at login
 

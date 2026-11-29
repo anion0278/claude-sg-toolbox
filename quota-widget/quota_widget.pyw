@@ -13,6 +13,9 @@ UI features:
   * Adjustable transparency; settings slide out in an expander (⚙ button).
   * Auto-opaque on mouse hover, back to the configured alpha when the mouse leaves.
   * No taskbar / alt-tab entry — tray icon only (right-click: Reset to center / Close).
+  * An "esoul" row when ExternalSoul's My Computer agent is installed: whether
+    esoul is using this machine right now (terminal / command / Claude), with
+    every period of use written to esoul_usage.log.
 
 No third-party dependencies — standard library only (tkinter + urllib + ctypes).
 """
@@ -25,6 +28,7 @@ import queue
 import random
 import shutil
 import socket
+import subprocess
 import threading
 import datetime
 import traceback
@@ -32,6 +36,17 @@ import urllib.request
 import urllib.error
 import ctypes
 from ctypes import wintypes
+
+# ---------------------------------------------------------------------------
+# Avast/AVG TLS inspection injects SSLKEYLOGFILE into every process, pointing
+# at its own device object (\\.\aswMonFltProxy\<id>).  Python's ssl module
+# opens that path for writing while building *any* SSLContext; once the Avast
+# service restarts, the injected handle goes stale and context creation fails
+# with PermissionError: [Errno 13] forever, so the widget shows
+# "no connection (PermissionError)" until it is restarted.  The variable is a
+# TLS-debugging aid this widget never needs, so drop it unconditionally.
+# ---------------------------------------------------------------------------
+os.environ.pop("SSLKEYLOGFILE", None)
 
 # ---------------------------------------------------------------------------
 # DPI awareness — MUST run before any Tk window is created, otherwise Windows
@@ -113,6 +128,7 @@ ROWS = [
     ("five_hour",      "5h"),
     ("seven_day",      "7d all"),
     ("seven_day_opus", "7d Opus"),
+    ("seven_day_fable", "7d Fable"),   # synthesized by add_fable(); own weekly quota
 ]
 
 TOPMOST_TICK_MS  = 800                # how often we verify the topmost ex-style
@@ -421,6 +437,416 @@ def color_for(pct, severity):
     return GREEN
 
 
+def add_fable(data):
+    """Fable has its own weekly quota, separate from "7d all". The API has no
+    top-level field for it: it exists only as a limits[] entry
+    {kind: weekly_scoped, scope.model.display_name: "Fable", percent, resets_at}.
+    Expose it as data["seven_day_fable"] in the same shape as the other windows
+    so the normal row rendering works. No such entry (plan without Fable) = no key."""
+    for l in (data.get("limits") or []):
+        model = ((l.get("scope") or {}).get("model") or {}).get("display_name")
+        if (l.get("kind") == "weekly_scoped" and model == "Fable"
+                and l.get("percent") is not None):
+            data["seven_day_fable"] = {"utilization": float(l["percent"]),
+                                       "resets_at": l.get("resets_at"),
+                                       "severity": l.get("severity")}
+            break
+    return data
+
+
+# ---------------------------------------------------------------------------
+# esoul agent probe — is ExternalSoul's "My Computer" agent on this machine
+# alive, and is esoul USING it right now?  Read-only, local, no network:
+#   * alive    : the agent rewrites ~/.esoul-computer/terminal-state on every
+#                60 s heartbeat, so a fresh mtime means it is running.
+#   * commands : files in ~/.esoul-computer/running are the agent's in-flight
+#                command / file-op markers (helpers carry a dot: x.done, x.out).
+#   * viewers  : a browser terminal is a websocket from cloudflared to the
+#                terminal host's loopback port. Tunnel health checks (the
+#                agent's and esoul's) also connect there but close within a
+#                few seconds, so only a connection that lasts counts.
+#   * claude   : claude.exe whose ancestry runs through the terminal host or
+#                anything under ~/.esoul-computer (Claude started by esoul —
+#                the part that spends this very quota).
+# ---------------------------------------------------------------------------
+ESOUL_DIR      = os.path.join(os.path.expanduser("~"), ".esoul-computer")
+ESOUL_POLL_SEC = 3
+ESOUL_HB_STALE = 150                  # 2.5 heartbeats without a beat = not running
+ESOUL_LOG      = os.path.join(_HERE, "esoul_usage.log")
+ESOUL_VIEWER_MIN = 10                 # seconds a connection must last to be a viewer
+                                      # (tunnel health checks hold one for ~3 s)
+CLAUDE_BUSY_CPU  = 0.08               # share of one core that means "working"
+                                      # (an idle one peaks at ~2.6 % over 3 s)
+CLAUDE_BUSY_HOLD = 20               # seconds "working" outlives the last burst
+BLUE           = "#58a6ff"
+BLUE_DIM       = "#2f6fb8"
+
+# dock fix (Lenovo ThinkPad TB4 Dock 40B0): the button and tray item exist only
+# where the fix-dock skill is installed, so the published widget stays generic
+_CLAUDE_HOME = os.path.join(os.path.expanduser("~"), ".claude")
+DOCK_FIX     = os.path.join(_CLAUDE_HOME, "skills", "fix-dock", "scripts", "fix-ghost-routers.ps1")
+DOCK_ELEVATE = os.path.join(_CLAUDE_HOME, "helpers", "run-elevated.ps1")
+# the laptop's own panel: Windows can report it active while it shows nothing; a refresh
+# rate change and back (a modeset) revives it. No admin rights needed.
+DISPLAY_KICK = os.path.join(_CLAUDE_HOME, "skills", "fix-dock", "scripts", "kick-internal-display.ps1")
+KICK_SKIPPED = 3                              # exit code: no internal panel on the desktop
+DOCK_ROUTER  = r"USB4\VID_8087&PID_0B26*"    # the dock's own USB4 router (Goshen Ridge)
+DOCK_USB     = r"USB\VID_17EF&PID_30B5*"      # the dock itself, visible even on USB 2.0
+DOCK_REPLUG  = "replug, power off 30 s\nthen press ⚓ again"
+DOCK_SHOW_MS = 90_000                         # how long the result stays on screen
+DOCK_AVAILABLE = os.path.exists(DOCK_FIX) and os.path.exists(DOCK_ELEVATE)
+_NO_WINDOW   = 0x08000000                     # CREATE_NO_WINDOW
+
+
+def _pwsh():
+    return shutil.which("pwsh") or "powershell.exe"
+
+
+def _pnp_present(pattern):
+    """Plain PnP read, no admin needed — so these checks never cost a UAC prompt."""
+    cmd = ("@(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | "
+           f"Where-Object {{ $_.InstanceId -like '{pattern}' }}).Count")
+    r = subprocess.run([_pwsh(), "-NoProfile", "-Command", cmd], capture_output=True,
+                       text=True, timeout=60, creationflags=_NO_WINDOW)
+    return int((r.stdout or "0").strip() or 0) > 0
+
+
+def dock_router_present():
+    """True while the dock's USB4 router is attached, i.e. the tunnel is up."""
+    return _pnp_present(DOCK_ROUTER)
+
+
+def dock_usb_present():
+    """True while the laptop sees the dock at all. With a broken tunnel its USB 2.0
+    part stays visible; without even that, the fix script has nothing to work on."""
+    return _pnp_present(DOCK_USB)
+
+
+def dock_fix_outcome(router_present, usb_present, run_fix, notify, kick_display=None):
+    """What the dock button does. Returns the final (dot colour, text) to show.
+
+    The laptop's own screen is reset last, whatever the dock result was: it does not
+    depend on the dock, and the dock rescan may reconfigure the displays first."""
+    color, text = _dock_only_outcome(router_present, usb_present, run_fix, notify)
+    if kick_display is None:
+        return color, text
+    notify(BLUE, "resetting laptop screen…")
+    try:
+        rc = kick_display()
+    except Exception:
+        rc = -1
+    if rc == KICK_SKIPPED:
+        return color, text
+    sep = "\n" if "\n" in text else " · "
+    if rc == 0:
+        return color, text + sep + "laptop screen reset"
+    return (ORANGE if color == GREEN else color), text + sep + "screen reset failed"
+
+
+def _dock_only_outcome(router_present, usb_present, run_fix, notify):
+    if router_present():
+        return GREEN, "tunnel up, nothing to fix"
+    if not usb_present():
+        return RED, "no dock · " + DOCK_REPLUG
+    notify(ORANGE, "tunnel down · confirm UAC…")
+    rc = run_fix()
+    if rc != 0:
+        return ORANGE, f"not run (exit {rc}, UAC declined?)"
+    if router_present():
+        return GREEN, "fixed · monitor back in ~30 s"
+    return RED, "still down · " + DOCK_REPLUG
+
+
+def run_dock_fix():
+    """Runs fix-ghost-routers.ps1 elevated (one UAC prompt) and waits for it.
+    Returns the exit code; non-zero also when UAC was declined."""
+    r = subprocess.run([_pwsh(), "-NoProfile", "-File", DOCK_ELEVATE, "-Script", DOCK_FIX],
+                       capture_output=True, timeout=600, creationflags=_NO_WINDOW)
+    return r.returncode
+
+
+def run_display_kick():
+    """Refresh-rate change and back on the laptop's own panel (kick-internal-display.ps1).
+    Returns its exit code: 0 done, 3 skipped (no panel on the desktop), else failure."""
+    r = subprocess.run([_pwsh(), "-NoProfile", "-File", DISPLAY_KICK], capture_output=True,
+                       timeout=60, creationflags=_NO_WINDOW)
+    return r.returncode
+
+_TH32CS_SNAPPROCESS = 0x2
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_TCP_TABLE_OWNER_PID_ALL = 5
+_MIB_TCP_STATE_ESTAB = 5
+
+
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260)]
+
+
+class _MIB_TCPROW_OWNER_PID(ctypes.Structure):
+    _fields_ = [("dwState", wintypes.DWORD), ("dwLocalAddr", wintypes.DWORD),
+                ("dwLocalPort", wintypes.DWORD), ("dwRemoteAddr", wintypes.DWORD),
+                ("dwRemotePort", wintypes.DWORD), ("dwOwningPid", wintypes.DWORD)]
+
+
+_esoul_api_ready = False
+
+
+def _setup_esoul_api():
+    """argtypes for every handle-passing call (64-bit handles must not be
+    truncated to int — the same trap the tray icon fell into)."""
+    global _esoul_api_ready
+    if _esoul_api_ready:
+        return
+    k32 = ctypes.windll.kernel32
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    k32.Process32FirstW.restype = wintypes.BOOL
+    k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+    k32.Process32NextW.restype = wintypes.BOOL
+    k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    k32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD,
+                                               wintypes.LPWSTR,
+                                               ctypes.POINTER(wintypes.DWORD)]
+    k32.CloseHandle.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.GetProcessTimes.restype = wintypes.BOOL
+    k32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    ip = ctypes.windll.iphlpapi
+    ip.GetExtendedTcpTable.restype = wintypes.DWORD
+    ip.GetExtendedTcpTable.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD),
+                                       wintypes.BOOL, wintypes.ULONG, ctypes.c_int,
+                                       wintypes.ULONG]
+    _esoul_api_ready = True
+
+
+def _process_table():
+    """{pid: (ppid, exe_name_lower)} from a Toolhelp snapshot."""
+    _setup_esoul_api()
+    k32 = ctypes.windll.kernel32
+    snap = k32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == wintypes.HANDLE(-1).value:
+        return {}
+    procs = {}
+    try:
+        e = _PROCESSENTRY32W()
+        e.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+        ok = k32.Process32FirstW(snap, ctypes.byref(e))
+        while ok:
+            procs[e.th32ProcessID] = (e.th32ParentProcessID, e.szExeFile.lower())
+            ok = k32.Process32NextW(snap, ctypes.byref(e))
+    finally:
+        k32.CloseHandle(snap)
+    return procs
+
+
+def _image_path(pid):
+    _setup_esoul_api()
+    k32 = ctypes.windll.kernel32
+    h = k32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not h:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        size = wintypes.DWORD(len(buf))
+        if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+            return buf.value.lower()
+        return ""
+    finally:
+        k32.CloseHandle(h)
+
+
+def _cpu_seconds(pid):
+    """Kernel + user CPU time of a process, or None if it can't be read."""
+    _setup_esoul_api()
+    k32 = ctypes.windll.kernel32
+    h = k32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not h:
+        return None
+    try:
+        t = [wintypes.FILETIME() for _ in range(4)]
+        if not k32.GetProcessTimes(h, *[ctypes.byref(x) for x in t]):
+            return None
+        ft = lambda f: (f.dwHighDateTime << 32 | f.dwLowDateTime) / 1e7
+        return ft(t[2]) + ft(t[3])
+    finally:
+        k32.CloseHandle(h)
+
+
+def _established_to(port, owner_pid):
+    """Client ports of ESTABLISHED IPv4 connections into `port` owned by
+    `owner_pid` (the server side of each connection)."""
+    _setup_esoul_api()
+    ip = ctypes.windll.iphlpapi
+    size = wintypes.DWORD(0)
+    ip.GetExtendedTcpTable(None, ctypes.byref(size), False, socket.AF_INET,
+                           _TCP_TABLE_OWNER_PID_ALL, 0)
+    buf = ctypes.create_string_buffer(size.value + 4096)
+    size = wintypes.DWORD(len(buf))
+    if ip.GetExtendedTcpTable(buf, ctypes.byref(size), False, socket.AF_INET,
+                              _TCP_TABLE_OWNER_PID_ALL, 0) != 0:
+        return set()
+    n = ctypes.cast(buf, ctypes.POINTER(wintypes.DWORD))[0]
+    rows = ctypes.cast(ctypes.addressof(buf) + ctypes.sizeof(wintypes.DWORD),
+                       ctypes.POINTER(_MIB_TCPROW_OWNER_PID * n)).contents
+    out = set()
+    for r in rows:
+        if (r.dwState == _MIB_TCP_STATE_ESTAB and r.dwOwningPid == owner_pid
+                and socket.ntohs(r.dwLocalPort & 0xFFFF) == port):
+            out.add(socket.ntohs(r.dwRemotePort & 0xFFFF))
+    return out
+
+
+def _read_small(name):
+    try:
+        with open(os.path.join(ESOUL_DIR, name), "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+class EsoulProbe:
+    """One sample per call; remembers when each connection was first seen so
+    a terminal viewer is only counted once it has lasted ESOUL_VIEWER_MIN."""
+
+    def __init__(self):
+        self._first_seen = {}             # client port -> first time seen
+        self._cpu = {}                    # pid -> (wall time, cpu seconds)
+        self._busy_at = {}                # pid -> last time it was seen working
+
+    def sample(self):
+        st = {"installed": os.path.isfile(os.path.join(ESOUL_DIR, "agent.sh")),
+              "alive": False, "commands": 0, "viewers": 0, "sessions": 0,
+              "claude": 0, "claude_busy": 0}
+        if not st["installed"]:
+            return st
+        try:
+            age = time.time() - os.path.getmtime(os.path.join(ESOUL_DIR, "terminal-state"))
+            st["alive"] = age <= ESOUL_HB_STALE
+        except OSError:
+            pass
+        try:
+            st["commands"] = sum(1 for n in os.listdir(os.path.join(ESOUL_DIR, "running"))
+                                 if "." not in n)
+        except OSError:
+            pass
+
+        procs = _process_table()
+        esoul_dir = os.path.normcase(ESOUL_DIR).lower() + os.sep
+        host_pid = 0
+        try:
+            p = int(_read_small("host.pid") or 0)
+            if p in procs and _image_path(p).startswith(esoul_dir):
+                host_pid = p
+        except ValueError:
+            pass
+
+        if host_pid:
+            port = 0
+            try:
+                port = int(_read_small("host-port") or _read_small("port") or 0)
+            except ValueError:
+                pass
+            conns = _established_to(port, host_pid) if port else set()
+            now_c = time.time()
+            self._first_seen = {c: self._first_seen.get(c, now_c) for c in conns}
+            st["viewers"] = sum(1 for t in self._first_seen.values()
+                                if now_c - t >= ESOUL_VIEWER_MIN)
+            st["sessions"] = sum(1 for pid, (pp, exe) in procs.items()
+                                 if pp == host_pid
+                                 and exe not in ("conhost.exe", "openconsole.exe"))
+        else:
+            self._first_seen = {}
+
+        # Claude processes started by esoul: count only the top claude.exe of
+        # each tree (Claude Code spawns claude.exe helpers under itself).
+        path_cache = {}
+
+        def from_esoul(pid):
+            seen = set()
+            cur = procs.get(pid, (0, ""))[0]
+            for _ in range(16):
+                if not cur or cur in seen or cur not in procs:
+                    return False
+                if cur == host_pid:
+                    return True
+                seen.add(cur)
+                if cur not in path_cache:
+                    path_cache[cur] = _image_path(cur)
+                if path_cache[cur].startswith(esoul_dir):
+                    return True
+                cur = procs[cur][0]
+            return False
+
+        now = time.time()
+        live = set()
+        for pid, (pp, exe) in procs.items():
+            if exe == "claude.exe" and procs.get(pp, (0, ""))[1] != "claude.exe":
+                if not from_esoul(pid):
+                    continue
+                live.add(pid)
+                st["claude"] += 1
+                # Working or just sitting at its prompt? An idle Claude Code
+                # burns a few ms of CPU a second; one that is streaming an answer
+                # or running tools burns far more. Hold "working" for a while
+                # so a pause between two tool calls does not flicker.
+                cpu = _cpu_seconds(pid)
+                prev = self._cpu.get(pid)
+                if cpu is not None:
+                    if prev and now > prev[0] and \
+                            (cpu - prev[1]) / (now - prev[0]) >= CLAUDE_BUSY_CPU:
+                        self._busy_at[pid] = now
+                    self._cpu[pid] = (now, cpu)
+                if now - self._busy_at.get(pid, 0) <= CLAUDE_BUSY_HOLD:
+                    st["claude_busy"] += 1
+        for d in (self._cpu, self._busy_at):
+            for pid in [p for p in d if p not in live]:
+                del d[pid]
+        return st
+
+
+def esoul_in_use(st):
+    return bool(st and (st["commands"] or st["viewers"] or st["claude_busy"]))
+
+
+def _n(word, k):
+    return word if k == 1 else f"{word} ×{k}"
+
+
+def esoul_describe(st):
+    """What esoul is doing with the agent, e.g. "terminal, Claude working"."""
+    parts = []
+    if st["viewers"]:
+        parts.append(_n("terminal", st["viewers"]))
+    if st["commands"]:
+        parts.append(_n("command", st["commands"]))
+    if st["claude_busy"]:
+        parts.append(_n("Claude", st["claude_busy"]) + " working")
+    return ", ".join(parts)
+
+
+def log_esoul(line):
+    try:
+        stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with open(ESOUL_LOG, "a", encoding="utf-8") as f:
+            f.write(f"{stamp}  {line}\n")
+        if os.path.getsize(ESOUL_LOG) > ERR_LOG_MAX:
+            with open(ESOUL_LOG, "r", encoding="utf-8", errors="replace") as f:
+                tail = f.read()[-ERR_LOG_MAX // 2:]
+            with open(ESOUL_LOG, "w", encoding="utf-8") as f:
+                f.write(tail[tail.find("\n") + 1:])
+    except OSError:
+        pass
+
+
 # ---------------------------------------------------------------------------
 # system tray icon (pure ctypes — no third-party deps)
 # ---------------------------------------------------------------------------
@@ -444,7 +870,7 @@ LR_LOADFROMFILE, LR_DEFAULTSIZE = 0x0010, 0x0040
 MF_STRING, MF_SEPARATOR = 0x0000, 0x0800
 TPM_RIGHTBUTTON, TPM_RETURNCMD = 0x0002, 0x0100
 
-ID_RESET, ID_CLOSE = 1001, 1002
+ID_RESET, ID_CLOSE, ID_DOCK = 1001, 1002, 1003
 
 
 class _GUID(ctypes.Structure):
@@ -492,13 +918,14 @@ class TrayIcon(threading.Thread):
     with a right-click menu. Menu actions are delivered via the supplied
     callbacks (which should marshal back onto the Tk thread)."""
 
-    def __init__(self, tip, icon_path, on_reset, on_close, on_toggle=None):
+    def __init__(self, tip, icon_path, on_reset, on_close, on_toggle=None, on_dock=None):
         super().__init__(daemon=True)
         self.tip = tip[:127]
         self.icon_path = icon_path
         self.on_reset = on_reset
         self.on_close = on_close
         self.on_toggle = on_toggle
+        self.on_dock = on_dock
         self.hwnd = None
         self._nid = None
         self._refs = []           # keep ctypes objects alive
@@ -526,6 +953,8 @@ class TrayIcon(threading.Thread):
         u32 = ctypes.windll.user32
         menu = u32.CreatePopupMenu()
         u32.AppendMenuW(menu, MF_STRING, ID_RESET, "Reset position to center")
+        if self.on_dock:
+            u32.AppendMenuW(menu, MF_STRING, ID_DOCK, "Fix dock")
         u32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
         u32.AppendMenuW(menu, MF_STRING, ID_CLOSE, "Close")
         pt = wintypes.POINT()
@@ -537,6 +966,8 @@ class TrayIcon(threading.Thread):
         u32.DestroyMenu(menu)
         if cmd == ID_RESET:
             self._safe(self.on_reset)
+        elif cmd == ID_DOCK and self.on_dock:
+            self._safe(self.on_dock)
         elif cmd == ID_CLOSE:
             self._safe(self.on_close)
 
@@ -828,8 +1259,16 @@ class QuotaWidget:
         btn_ref.pack(side="right")
         btn_ref.bind("<Button-1>", lambda e: self.refresh_async())
 
+        btns = [btn_close, btn_ref, btn_cfg]
+        if DOCK_AVAILABLE:
+            btn_dock = tk.Label(bar, text="⚓", bg=BG, fg=FG_DIM,
+                                font=("Segoe UI Symbol", 9), cursor="hand2")
+            btn_dock.pack(side="right", padx=(0, self.S(6)))
+            btn_dock.bind("<Button-1>", lambda e: self.fix_dock())
+            btns.append(btn_dock)
+
         self._bind_drag(bar, title)
-        for b in (btn_close, btn_ref, btn_cfg):
+        for b in btns:
             b.bind("<Enter>", lambda e, b=b: b.config(fg=FG))
             b.bind("<Leave>", lambda e, b=b: b.config(fg=FG_DIM))
 
@@ -837,6 +1276,45 @@ class QuotaWidget:
         self.body = tk.Frame(outer, bg=BG)
         self.body.pack(fill="both", expand=True, padx=self.S(8), pady=(self.S(2), self.S(4)))
         self.row_widgets = {}
+
+        # ---- esoul agent indicator (hidden while no agent is installed) ---
+        self.esoul_row = tk.Frame(outer, bg=BG)
+        tk.Label(self.esoul_row, text="esoul", bg=BG, fg=FG_DIM, width=9, anchor="w",
+                 font=("Segoe UI", 8)).pack(side="left")
+        d = self.S(9)
+        self.esoul_dot = tk.Canvas(self.esoul_row, width=d, height=d, bg=BG,
+                                   highlightthickness=0)
+        self.esoul_dot.pack(side="left", padx=(self.S(2), self.S(6)))
+        self._esoul_oval = self.esoul_dot.create_oval(0, 0, d - 1, d - 1,
+                                                      fill=FG_DIM, width=0)
+        self.esoul_text = tk.Label(self.esoul_row, text="", bg=BG, fg=FG_DIM,
+                                   font=("Segoe UI", 8), anchor="w")
+        self.esoul_text.pack(side="left")
+        self._bind_drag(self.esoul_row, self.esoul_text, self.esoul_dot)
+        self._esoul = None                  # latest probe sample (set by the worker)
+        self._esoul_shown = False
+        self._esoul_pulse = False
+        self._esoul_busy_since = None       # start of the current in-use period
+        self._esoul_busy_what = set()       # everything seen during that period
+        self._esoul_alive = None
+
+        # ---- dock fix status (shown only while a fix runs and shortly after) --
+        self.dock_row = tk.Frame(outer, bg=BG)
+        tk.Label(self.dock_row, text="dock", bg=BG, fg=FG_DIM, width=9, anchor="w",
+                 font=("Segoe UI", 8)).pack(side="left")
+        self.dock_dot = tk.Canvas(self.dock_row, width=d, height=d, bg=BG,
+                                  highlightthickness=0)
+        self.dock_dot.pack(side="left", padx=(self.S(2), self.S(6)))
+        self._dock_oval = self.dock_dot.create_oval(0, 0, d - 1, d - 1,
+                                                    fill=FG_DIM, width=0)
+        self.dock_text = tk.Label(self.dock_row, text="", bg=BG, fg=FG,
+                                  font=("Segoe UI", 8), anchor="w", justify="left")
+        self.dock_text.pack(side="left")
+        for w in (self.dock_row, self.dock_dot, self.dock_text):
+            w.bind("<Button-1>", lambda e: self._dock_hide())   # click = dismiss
+        self._dock_busy = False
+        self._dock_shown = False
+        self._dock_hide_id = None
 
         # ---- settings expander (hidden until ⚙) --------------------------
         self.settings = tk.Frame(outer, bg=BG)
@@ -882,6 +1360,7 @@ class QuotaWidget:
         self._pump_commands()               # ~80ms poll of the tray-action inbox
         self.root.after(300, self._init_monitors)   # snap to right monitor + watch changes
         self.refresh_async()
+        threading.Thread(target=self._esoul_worker, daemon=True).start()
 
     # -- cross-thread command inbox (tray runs in another thread) ----------
     def post(self, cmd):
@@ -897,9 +1376,57 @@ class QuotaWidget:
                 elif cmd == "quit":
                     self.quit()
                     return
+                elif cmd == "dock":
+                    self.fix_dock()
+                elif cmd == "dock_done":
+                    self._dock_busy = False
+                    self._dock_hide_id = self.root.after(DOCK_SHOW_MS, self._dock_hide)
+                elif isinstance(cmd, tuple) and cmd[0] == "dock_msg":
+                    self._dock_show(cmd[1], cmd[2])
         except queue.Empty:
             pass
         self.root.after(80, self._pump_commands)
+
+    # -- dock fix (Lenovo 40B0, see ~/.claude/skills/fix-dock) -------------
+    def fix_dock(self):
+        if self._dock_busy or not DOCK_AVAILABLE:
+            return
+        self._dock_busy = True
+        if self._dock_hide_id:
+            self.root.after_cancel(self._dock_hide_id)
+            self._dock_hide_id = None
+        self._dock_show(BLUE, "checking…")
+        threading.Thread(target=self._dock_worker, daemon=True).start()
+
+    def _dock_worker(self):
+        """Off the Tk thread: results go back through the command inbox."""
+        try:
+            msg = dock_fix_outcome(dock_router_present, dock_usb_present, run_dock_fix,
+                                   lambda dot, text: self.post(("dock_msg", dot, text)),
+                                   kick_display=(run_display_kick
+                                                 if os.path.exists(DISPLAY_KICK) else None))
+        except Exception as e:
+            msg = (RED, f"error: {e}"[:60])
+        self.post(("dock_msg",) + msg)
+        self.post("dock_done")
+
+    def _dock_show(self, dot, text):
+        if not self._dock_shown:
+            self.dock_row.pack(fill="x", padx=self.S(8), pady=(0, self.S(4)),
+                               before=self.footer)
+            self._dock_shown = True
+        self.dock_dot.itemconfig(self._dock_oval, fill=dot)
+        self.dock_text.config(text=text)
+
+    def _dock_hide(self):
+        if self._dock_busy:
+            return
+        if self._dock_hide_id:
+            self.root.after_cancel(self._dock_hide_id)
+            self._dock_hide_id = None
+        if self._dock_shown:
+            self.dock_row.pack_forget()
+            self._dock_shown = False
 
     # -- settings / transparency ------------------------------------------
     def toggle_settings(self):
@@ -1157,7 +1684,7 @@ class QuotaWidget:
 
     def _apply_fetch(self, result):
         if "data" in result:
-            self.data = result["data"]
+            self.data = add_fable(result["data"])
             self.error = self.transient = None
             self.backoff = 0
             self.last_update = datetime.datetime.now()
@@ -1191,6 +1718,8 @@ class QuotaWidget:
 
     # -- rendering ---------------------------------------------------------
     def _sev_for(self, data, key):
+        if key == "seven_day_fable":
+            return (data.get(key) or {}).get("severity")
         kind = {"five_hour": "session", "seven_day": "weekly_all",
                 "seven_day_sonnet": "weekly_scoped",
                 "seven_day_opus": "weekly_scoped"}.get(key)
@@ -1230,6 +1759,11 @@ class QuotaWidget:
         d = self.data or {}
         for key, label in self.rows:
             node = d.get(key)
+            if key == "seven_day_fable" and not node:
+                # plan without a Fable quota: hide the row instead of showing n/a
+                if key in self.row_widgets:
+                    self.row_widgets[key]["fr"].pack_forget()
+                continue
             r = self._ensure_row(key, label)
             r["fr"].pack(fill="x", pady=self.S(2))
             if not node or node.get("utilization") is None:
@@ -1269,7 +1803,77 @@ class QuotaWidget:
             eta = fmt_eta(r["_reset"])
             r["val"].config(text=f"{float(pct):.0f}%  ·  in {eta}")
 
+    # -- esoul agent indicator --------------------------------------------
+    def _esoul_worker(self):
+        """Samples off the Tk thread; the UI tick only reads self._esoul (a
+        single attribute assignment, so no lock is needed)."""
+        probe = EsoulProbe()
+        while True:
+            try:
+                self._esoul = probe.sample()
+            except Exception:
+                log_fetch_error("esoul probe failed", traceback.format_exc())
+                time.sleep(60)            # don't spin on a persistent failure
+            time.sleep(ESOUL_POLL_SEC)
+
+    def _esoul_render(self):
+        st = self._esoul
+        if not st or not st["installed"]:
+            if self._esoul_shown:
+                self.esoul_row.pack_forget()
+                self._esoul_shown = False
+            return
+        if not self._esoul_shown:
+            self.esoul_row.pack(fill="x", padx=self.S(8), pady=(0, self.S(4)),
+                                before=self.footer)
+            self._esoul_shown = True
+
+        self._esoul_log(st)
+        busy = esoul_in_use(st)
+        if not st["alive"]:
+            dot, text, fg = ORANGE, "agent not running", FG_DIM
+        elif busy:
+            self._esoul_pulse = not self._esoul_pulse
+            dot = BLUE if self._esoul_pulse else BLUE_DIM
+            text, fg = "in use · " + esoul_describe(st), FG
+        elif st["claude"]:
+            dot, text, fg = BLUE_DIM, "idle · " + _n("Claude", st["claude"]) + " open", FG_DIM
+        else:
+            dot, text, fg = GREEN, "ready", FG_DIM
+        self.esoul_dot.itemconfig(self._esoul_oval, fill=dot)
+        if self.esoul_text.cget("text") != text:
+            self.esoul_text.config(text=text, fg=fg)
+        elif self.esoul_text.cget("fg") != fg:
+            self.esoul_text.config(fg=fg)
+
+    def _esoul_log(self, st):
+        """One line when esoul starts using the agent, one when it stops (with
+        how long and what for), plus agent up/down — the answer to "when was
+        it used?" that the agent itself never writes down."""
+        alive = bool(st["alive"])
+        if self._esoul_alive is not None and alive != self._esoul_alive:
+            log_esoul("agent running" if alive else "agent stopped (no heartbeat)")
+        self._esoul_alive = alive
+
+        busy = esoul_in_use(st)
+        what = esoul_describe(st)
+        if busy and self._esoul_busy_since is None:
+            self._esoul_busy_since = time.time()
+            self._esoul_busy_what = set(what.split(", "))
+            log_esoul(f"in use: {what}")
+        elif busy:
+            new = set(what.split(", ")) - self._esoul_busy_what
+            if new:
+                self._esoul_busy_what |= new
+                log_esoul(f"  + {', '.join(sorted(new))}")
+        elif self._esoul_busy_since is not None:
+            secs = int(time.time() - self._esoul_busy_since)
+            log_esoul(f"idle again after {secs // 60}m {secs % 60:02d}s")
+            self._esoul_busy_since = None
+            self._esoul_busy_what = set()
+
     def _tick(self):
+        self._esoul_render()
         # Tk timers don't run while the machine is suspended, so a wall clock
         # that jumped far ahead between two 1s ticks means we just woke up. The
         # access token is likely expired AND the NIC/DNS aren't up yet, which is
@@ -1308,6 +1912,7 @@ def main():
         on_reset=lambda: widget.post("center"),
         on_close=lambda: widget.post("quit"),
         on_toggle=None,
+        on_dock=(lambda: widget.post("dock")) if DOCK_AVAILABLE else None,
     )
     widget.tray = tray
     tray.start()
